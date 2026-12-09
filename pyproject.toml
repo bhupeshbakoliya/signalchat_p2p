@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "signalchat-p2p-lab"
+version = "0.1.0"
+description = "Standalone Python WebRTC P2P connectivity lab with cloud signaling and TURN fallback"
+requires-python = ">=3.11"
+dependencies = [
+  "aiortc>=1.9,<2",
+  "aiohttp>=3.9,<4",
+  "fastapi>=0.110,<1",
+  "uvicorn[standard]>=0.27,<1",
+  "pydantic-settings>=2.2,<3",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<9", "pytest-asyncio>=0.23,<1", "httpx>=0.27,<1"]
+
+[project.scripts]
+p2p-signal-server = "p2p.server:main"
+p2p-peer = "p2p.client:main"
+
+[tool.setuptools.packages.find]
+include = ["p2p*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
