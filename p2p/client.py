@@ -61,7 +61,9 @@ async def fetch_ice_configuration(session: aiohttp.ClientSession, server: str,
 
 
 async def run_client(args: argparse.Namespace) -> None:
-    timeout = aiohttp.ClientTimeout(total=20)
+    timeout = aiohttp.ClientTimeout(
+        total=None, connect=20, sock_connect=20, sock_read=None
+    )
     async with aiohttp.ClientSession(timeout=timeout) as session:
         configuration = await fetch_ice_configuration(
             session, args.server, args.force_relay
@@ -98,6 +100,26 @@ async def run_client(args: argparse.Namespace) -> None:
         @pc.on("connectionstatechange")
         async def on_connectionstatechange() -> None:
             print(f"\n[WebRTC] connection state: {pc.connectionState}")
+            if pc.connectionState == "connected":
+                try:
+                    stats = await pc.getStats()
+                    for report in stats.values():
+                        if (
+                            report.type == "candidate-pair"
+                            and getattr(report, "state", None) == "succeeded"
+                            and getattr(report, "nominated", False)
+                        ):
+                            local = stats.get(report.localCandidateId)
+                            remote = stats.get(report.remoteCandidateId)
+                            local_type = getattr(local, "candidateType", "unknown")
+                            remote_type = getattr(remote, "candidateType", "unknown")
+                            print(
+                                f"[ICE path] local={local_type}, remote={remote_type}; "
+                                f"{'TURN relay selected' if 'relay' in (local_type, remote_type) else 'direct path'}"
+                            )
+                            break
+                except Exception:
+                    log.debug("Could not inspect selected ICE candidate pair", exc_info=True)
             if pc.connectionState in {"failed", "closed"}:
                 connected.clear()
 
