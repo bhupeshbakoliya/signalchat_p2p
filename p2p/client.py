@@ -41,7 +41,7 @@ def signaling_sdp(args: argparse.Namespace, pc: RTCPeerConnection) -> str:
         if not line.startswith("a=candidate:")
         or " typ relay" in line
     ]
-    return "\\r\\n".join(filtered) + "\\r\\n"
+    return "\r\n".join(filtered) + "\r\n"
 
 
 def websocket_url(server: str, room: str) -> str:
