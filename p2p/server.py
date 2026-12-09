@@ -5,12 +5,11 @@ import json
 import logging
 import os
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from typing import Any
 
 import aiohttp
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request
-from fastapi.responses import JSONResponse
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("signalchat.p2p")
@@ -26,11 +25,12 @@ STUN_URLS = [u.strip() for u in os.getenv(
     "P2P_STUN_URLS", "stun:stun.cloudflare.com:3478"
 ).split(",") if u.strip()]
 
-# Single-process, in-memory rooms for this preliminary test only.
+# Single-process, in-memory rooms and rate limits for this preliminary test.
 rooms: dict[str, dict[str, Any]] = {}
 room_lock = asyncio.Lock()
-ice_cache: dict[str, Any] = {"expires": 0, "servers": None}
-ice_lock = asyncio.Lock()
+ice_requests: dict[str, deque[float]] = defaultdict(deque)
+ice_rate_limit_lock = asyncio.Lock()
+ICE_REQUESTS_PER_MINUTE = int(os.getenv("ICE_CONFIG_RATE_LIMIT_PER_MINUTE", "20"))
 
 
 @app.get("/health")
@@ -38,63 +38,74 @@ async def health() -> dict[str, Any]:
     return {"status": "ok", "service": "p2p-signaling", "rooms": len(rooms)}
 
 
+async def check_ice_rate_limit(request: Request) -> None:
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    async with ice_rate_limit_lock:
+        requests = ice_requests[client_ip]
+        while requests and now - requests[0] >= 60:
+            requests.popleft()
+        if len(requests) >= ICE_REQUESTS_PER_MINUTE:
+            raise HTTPException(status_code=429, detail="Too many ICE configuration requests")
+        requests.append(now)
+
+
 async def cloudflare_ice_servers() -> list[dict[str, Any]]:
     if not TURN_KEY_ID or not TURN_KEY_API_TOKEN:
         return [{"urls": STUN_URLS}]
 
-    now = time.time()
-    async with ice_lock:
-        if ice_cache["servers"] and ice_cache["expires"] > now + 60:
-            return ice_cache["servers"]
+    url = (
+        "https://rtc.live.cloudflare.com/v1/turn/keys/"
+        f"{TURN_KEY_ID}/credentials/generate-ice-servers"
+    )
+    headers = {
+        "Authorization": f"Bearer {TURN_KEY_API_TOKEN}",
+        "Content-Type": "application/json",
+    }
+    timeout = aiohttp.ClientTimeout(total=12)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                url, headers=headers, json={"ttl": TURN_CREDENTIAL_TTL}
+            ) as response:
+                body = await response.text()
+                if response.status >= 400:
+                    log.error("Cloudflare TURN API returned %s: %s",
+                              response.status, body[:500])
+                    raise HTTPException(
+                        status_code=502,
+                        detail="Cloudflare TURN credential generation failed",
+                    )
+                data = json.loads(body)
+    except HTTPException:
+        raise
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+        log.exception("Could not obtain Cloudflare ICE credentials")
+        raise HTTPException(
+            status_code=502, detail="Could not contact Cloudflare TURN API"
+        ) from exc
 
-        url = (
-            "https://rtc.live.cloudflare.com/v1/turn/keys/"
-            f"{TURN_KEY_ID}/credentials/generate-ice-servers"
-        )
-        headers = {
-            "Authorization": f"Bearer {TURN_KEY_API_TOKEN}",
-            "Content-Type": "application/json",
-        }
-        timeout = aiohttp.ClientTimeout(total=12)
-        try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(
-                    url, headers=headers, json={"ttl": TURN_CREDENTIAL_TTL}
-                ) as response:
-                    body = await response.text()
-                    if response.status >= 400:
-                        log.error("Cloudflare TURN API returned %s: %s",
-                                  response.status, body[:500])
-                        raise HTTPException(
-                            status_code=502,
-                            detail="Cloudflare TURN credential generation failed",
-                        )
-                    data = json.loads(body)
-        except HTTPException:
-            raise
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
-            log.exception("Could not obtain Cloudflare ICE credentials")
-            raise HTTPException(
-                status_code=502, detail="Could not contact Cloudflare TURN API"
-            ) from exc
+    servers = data.get("iceServers")
+    if not isinstance(servers, list) or not servers:
+        log.error("Cloudflare response did not contain iceServers")
+        raise HTTPException(status_code=502, detail="Invalid ICE server response")
 
-        servers = data.get("iceServers")
-        if not isinstance(servers, list) or not servers:
-            log.error("Cloudflare response did not contain iceServers")
-            raise HTTPException(status_code=502, detail="Invalid ICE server response")
-
-        # Add configured STUN explicitly if Cloudflare response omitted it.
-        result = list(servers)
-        if STUN_URLS:
-            result.append({"urls": STUN_URLS})
-
-        ice_cache["servers"] = result
-        ice_cache["expires"] = now + max(60, TURN_CREDENTIAL_TTL - 120)
-        return result
+    # Cloudflare normally includes STUN already. Add configured STUN only if absent.
+    has_stun = any(
+        any(str(url).startswith("stun:") for url in
+            (item.get("urls", []) if isinstance(item.get("urls"), list)
+             else [item.get("urls", "")]))
+        for item in servers if isinstance(item, dict)
+    )
+    result = list(servers)
+    if STUN_URLS and not has_stun:
+        result.append({"urls": STUN_URLS})
+    return result
 
 
 @app.get("/ice-config")
-async def ice_config() -> dict[str, Any]:
+async def ice_config(request: Request) -> dict[str, Any]:
+    await check_ice_rate_limit(request)
     return {"iceServers": await cloudflare_ice_servers()}
 
 
@@ -118,7 +129,6 @@ async def signaling(websocket: WebSocket, room_id: str) -> None:
 
     await websocket.accept()
     async with room_lock:
-        # Expire stale empty rooms.
         now = time.time()
         stale = [
             rid for rid, room in rooms.items()
