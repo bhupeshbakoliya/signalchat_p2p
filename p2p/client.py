@@ -17,24 +17,31 @@ from aiortc import (
 log = logging.getLogger("signalchat.peer")
 
 
-def require_relay_candidate(args: argparse.Namespace, pc: RTCPeerConnection) -> None:
-    """In relay-check mode, verify ICE gathered a TURN candidate.
-
-    This checks allocation, not that the selected connection must use TURN:
-    aiortc still gathers host candidates and may prefer a direct route.
-    """
-    if not args.force_relay:
-        return
+def signaling_sdp(args: argparse.Namespace, pc: RTCPeerConnection) -> str:
+    """Return gathered SDP, optionally advertising only TURN relay candidates."""
     sdp = pc.localDescription.sdp if pc.localDescription else ""
-    has_relay = any(
-        line.startswith("a=candidate:") and " typ relay" in line
-        for line in sdp.splitlines()
-    )
-    if not has_relay:
+    if not args.force_relay:
+        return sdp
+
+    lines = sdp.splitlines()
+    relay_lines = [
+        line for line in lines
+        if line.startswith("a=candidate:") and " typ relay" in line
+    ]
+    if not relay_lines:
         raise RuntimeError(
             "No TURN relay candidate was gathered. Check Cloudflare TURN credentials "
             "and network access to the TURN endpoint."
         )
+
+    # Both peers use --force-relay to exchange relay candidates only. This
+    # prevents ICE from negotiating a host/server-reflexive path for this test.
+    filtered = [
+        line for line in lines
+        if not line.startswith("a=candidate:")
+        or " typ relay" in line
+    ]
+    return "\\r\\n".join(filtered) + "\\r\\n"
 
 
 def websocket_url(server: str, room: str) -> str:
@@ -174,11 +181,10 @@ async def run_client(args: argparse.Namespace) -> None:
 
                     offer = await pc.createOffer()
                     await pc.setLocalDescription(offer)
-                    require_relay_candidate(args, pc)
                     await ws.send_json({
                         "type": "offer",
                         "payload": {
-                            "sdp": pc.localDescription.sdp,
+                            "sdp": signaling_sdp(args, pc),
                             "type": pc.localDescription.type,
                         },
                     })
