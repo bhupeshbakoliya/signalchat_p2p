@@ -17,6 +17,26 @@ from aiortc import (
 log = logging.getLogger("signalchat.peer")
 
 
+def require_relay_candidate(args: argparse.Namespace, pc: RTCPeerConnection) -> None:
+    """In relay-check mode, verify ICE gathered a TURN candidate.
+
+    This checks allocation, not that the selected connection must use TURN:
+    aiortc still gathers host candidates and may prefer a direct route.
+    """
+    if not args.force_relay:
+        return
+    sdp = pc.localDescription.sdp if pc.localDescription else ""
+    has_relay = any(
+        line.startswith("a=candidate:") and " typ relay" in line
+        for line in sdp.splitlines()
+    )
+    if not has_relay:
+        raise RuntimeError(
+            "No TURN relay candidate was gathered. Check Cloudflare TURN credentials "
+            "and network access to the TURN endpoint."
+        )
+
+
 def websocket_url(server: str, room: str) -> str:
     parsed = urlparse(server)
     scheme = {"http": "ws", "https": "wss", "ws": "ws", "wss": "wss"}.get(parsed.scheme)
@@ -154,6 +174,7 @@ async def run_client(args: argparse.Namespace) -> None:
 
                     offer = await pc.createOffer()
                     await pc.setLocalDescription(offer)
+                    require_relay_candidate(args, pc)
                     await ws.send_json({
                         "type": "offer",
                         "payload": {
@@ -169,6 +190,7 @@ async def run_client(args: argparse.Namespace) -> None:
                     ))
                     answer = await pc.createAnswer()
                     await pc.setLocalDescription(answer)
+                    require_relay_candidate(args, pc)
                     await ws.send_json({
                         "type": "answer",
                         "payload": {
@@ -211,7 +233,7 @@ def main() -> None:
     parser.add_argument("--room", required=True, help="Shared room ID")
     parser.add_argument("--name", default="peer", help="Display name")
     parser.add_argument("--force-relay", action="store_true",
-                        help="Use TURN only, to verify relay allocation")
+                        help="Require a TURN relay candidate to be gathered; direct path may still be selected")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO)
