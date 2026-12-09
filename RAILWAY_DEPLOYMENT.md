@@ -1,73 +1,55 @@
-# Railway + Cloudflare Realtime TURN (preliminary lab)
+# Railway + Cloudflare Realtime TURN deployment
 
 ## Architecture
 
-- Railway: FastAPI signaling service (`/health`, `/ice-config`, `/ws`). It forwards only WebRTC SDP/ICE signaling messages.
-- Cloudflare Realtime TURN: managed STUN/TURN infrastructure. Railway asks Cloudflare for short-lived ICE credentials; the desktop clients use the returned `iceServers` configuration.
-- Python clients: establish WebRTC DataChannels directly when possible; use TURN only when direct ICE connectivity cannot be established.
+- Railway: FastAPI signaling service (`/health`, `/ice-config`, `/ws/{room_id}`). It forwards only WebRTC SDP/ICE negotiation messages.
+- Cloudflare Realtime TURN: managed STUN/TURN infrastructure. Railway requests short-lived ICE credentials; Python clients use the returned `iceServers`.
+- Python clients: establish a WebRTC DataChannel directly when possible; TURN is used when ICE selects a relay candidate.
 
 Railway does not host Coturn and does not need public UDP ingress in this architecture.
 
-## 1. Push to GitHub
+## Deploy
 
-Push the contents of this project directory (the directory containing `Dockerfile`, `pyproject.toml`, `railway.json`, and `p2p/`) to a GitHub repository.
+1. Push the project root (with `Dockerfile`, `pyproject.toml`, `railway.json`, and `p2p/`) to GitHub.
+2. Railway -> New Project -> Deploy from GitHub Repo -> select the repository.
+3. In service Settings -> Networking, generate a public domain.
+4. Railway injects `PORT`; the server binds to `0.0.0.0:$PORT`. Healthcheck path is `/health`.
 
-## 2. Deploy on Railway
+## Railway variables
 
-1. Railway -> New Project -> Deploy from GitHub Repo.
-2. Select the repository.
-3. Railway builds the included Dockerfile.
-4. In the service Settings -> Networking, generate a public domain.
-5. The app binds to `0.0.0.0:$PORT` using Railway's injected `PORT` variable. Healthcheck path is `/health`.
+Set:
 
-## 3. Add Railway variables
-
-Set these in the Railway service Variables tab:
-
-- `TURN_KEY_ID`: Cloudflare Realtime TURN key ID (`uid` / dashboard Token ID).
-- `TURN_KEY_API_TOKEN`: Cloudflare Realtime TURN key secret (`secret` / dashboard API Token shown when creating the TURN key). This is NOT a general Cloudflare account API token.
+- `TURN_KEY_ID`: Cloudflare Realtime TURN key ID (`uid`).
+- `TURN_KEY_API_TOKEN`: TURN key secret (`secret`, shown once when the key is created). This is not a general Cloudflare account API token.
 - `TURN_CREDENTIAL_TTL=3600`
 - `P2P_STUN_URLS=stun:stun.cloudflare.com:3478`
 - `P2P_MAX_PEERS_PER_ROOM=2`
 - `P2P_ROOM_TTL_SECONDS=3600`
+- `ICE_CONFIG_RATE_LIMIT_PER_MINUTE=20`
 
-Never put the TURN key secret in GitHub or in the desktop client. Railway stores it server-side. The server calls Cloudflare's `generate-ice-servers` endpoint and returns only short-lived credentials to clients.
+Never put the TURN secret in GitHub or the desktop client.
 
-## 4. Verify deployment
+## Verify
 
-After deployment, suppose Railway gives you `https://YOUR-APP.up.railway.app`.
+If Railway gives a domain such as `https://YOUR-APP.up.railway.app`:
 
 - `https://YOUR-APP.up.railway.app/health` should return `{"status":"ok", ...}`.
-- `https://YOUR-APP.up.railway.app/ice-config` should return an `iceServers` array. When Cloudflare is configured correctly, it contains STUN and TURN entries, including temporary `username` and `credential` values.
-- WebSocket URL for clients: `wss://YOUR-APP.up.railway.app/ws`.
+- `https://YOUR-APP.up.railway.app/ice-config` should return an `iceServers` array. With Cloudflare credentials configured, it includes temporary TURN credentials.
+- WebSocket URL pattern: `wss://YOUR-APP.up.railway.app/ws/ROOM_ID`.
 
-Do not share the `/ice-config` response publicly; it contains temporary credentials (they expire, but should still be treated as secrets).
-
-## 5. Preliminary limitations
-
-- `/ice-config` is unauthenticated for this lab and has a small in-memory per-IP rate limit. Add authentication and stronger abuse controls before production.
-- Room IDs are temporary rendezvous codes, not identity or authorization.
-- Rooms are in-memory. Keep one Railway replica for the first tests; restarts clear rooms.
-- If Cloudflare credential generation fails, the signaling path falls back to STUN-only configuration. Direct connectivity may still work, but TURN fallback will not.
-- Cloudflare Realtime TURN standalone pricing is currently $0.05 per real-time GB outbound; it is free when used together with Cloudflare Realtime SFU. Check current pricing before sustained testing.
-- `/health` only proves the API is running. It does not prove that TURN allocations or P2P connectivity work.
-
-## 6. Local tests
+Test with two clients on different networks:
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -e '.[test]'
-cp .env.example .env
-# Add the Cloudflare TURN key ID and secret to .env.
-p2p-signal-server
+p2p-peer --server https://YOUR-APP.up.railway.app --room test-123 --name alice
+p2p-peer --server https://YOUR-APP.up.railway.app --room test-123 --name bob
 ```
 
-Then in two terminals:
+Use `--force-relay` on both clients to test TURN-only connectivity. Do not expose or post the `/ice-config` response; it contains temporary TURN credentials.
 
-```bash
-p2p-peer --server ws://127.0.0.1:8080/ws --room demo-1234 --name alice
-p2p-peer --server ws://127.0.0.1:8080/ws --room demo-1234 --name bob
-```
+## Limitations
 
-Run tests with `pytest -q`.
+- `/ice-config` is unauthenticated in this preliminary lab and protected only by a basic in-memory per-IP rate limit.
+- Room IDs are rendezvous identifiers, not identity or authorization.
+- Rooms and rate limits are in-memory. Keep one Railway replica for this test.
+- The /health endpoint only proves the API is running. It does not prove TURN allocation or P2P connectivity.
+- Cloudflare standalone TURN is billed at $0.05 per real-time GB outbound. It is free when used together with Cloudflare Realtime SFU. Check current pricing before sustained testing.
