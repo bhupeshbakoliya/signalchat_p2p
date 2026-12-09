@@ -102,6 +102,17 @@ async def run_client(args: argparse.Namespace) -> None:
                 connected.clear()
 
         async with session.ws_connect(ws_url, heartbeat=25) as ws:
+            async def input_sender() -> None:
+                while not ws.closed:
+                    await connected.wait()
+                    line = await asyncio.to_thread(input, "> ")
+                    if line.strip() == "/quit":
+                        await ws.close()
+                        return
+                    if data_channel is not None and data_channel.readyState == "open":
+                        data_channel.send(line)
+
+            sender_task = asyncio.create_task(input_sender())
             print(f"Joined room '{args.room}' as {args.name}. Waiting for another peer...")
             async for message in ws:
                 if message.type != aiohttp.WSMsgType.TEXT:
@@ -117,17 +128,7 @@ async def run_client(args: argparse.Namespace) -> None:
                 elif kind == "peer-joined" and not offer_started:
                     offer_started = True
                     data_channel = pc.createDataChannel("signalchat-text")
-
-                    @data_channel.on("open")
-                    def on_open() -> None:
-                        print("\n[connected] Text data channel is open. Type messages; /quit exits.")
-                        connected.set()
-
-                    @data_channel.on("message")
-                    def on_message(payload) -> None:
-                        if isinstance(payload, str):
-                            print(f"\n[{args.name} received] {payload}")
-                            print("> ", end="", flush=True)
+                    on_channel(data_channel)
 
                     offer = await pc.createOffer()
                     await pc.setLocalDescription(offer)
@@ -168,6 +169,11 @@ async def run_client(args: argparse.Namespace) -> None:
                 # aiortc gathers ICE candidates as part of setLocalDescription;
                 # the SDP sent above therefore contains its gathered candidates.
 
+            sender_task.cancel()
+            try:
+                await sender_task
+            except asyncio.CancelledError:
+                pass
             await pc.close()
 
 
